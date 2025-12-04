@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sphere Maze Navigator</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            overflow: hidden;
+            font-family: Arial, sans-serif;
+            background: #1a1a2e;
+        }
+
+        #canvas-container {
+            width: 100vw;
+            height: 100vh;
+        }
+
+        #info {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: white;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 15px;
+            border-radius: 8px;
+            font-size: 14px;
+            max-width: 350px;
+            z-index: 10;
+        }
+
+        #info h3 {
+            margin-bottom: 10px;
+            color: #4CAF50;
+        }
+
+        #info p {
+            margin: 5px 0;
+            line-height: 1.5;
+        }
+
+        #info kbd {
+            background: #333;
+            padding: 2px 6px;
+            border-radius: 3px;
+            border: 1px solid #555;
+            font-family: monospace;
+        }
+    </style>
+</head>
+<body>
+    <div id="canvas-container"></div>
+    <div id="info">
+        <h3>Sphere Maze Navigator</h3>
+        <p><strong>Controls:</strong></p>
+        <p><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or <kbd>↑</kbd><kbd>←</kbd><kbd>↓</kbd><kbd>→</kbd> - Move sphere</p>
+        <p><kbd>Mouse</kbd> - Rotate camera view</p>
+        <p><strong>Goal:</strong> Navigate through the maze!</p>
+        <p>The sphere cannot pass through walls.</p>
+    </div>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // Configuration
+        const CONFIG = {
+            SPHERE_RADIUS: 8,
+            WALL_WIDTH: 4,
+            WALL_HEIGHT: 20,
+            CELL_SIZE: 40,
+            MOVE_SPEED: 0.5,
+            COLLISION_BUFFER: 0.5
+        };
+
+        // Scene setup
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x1a1a2e);
+        scene.fog = new THREE.Fog(0x1a1a2e, 50, 400);
+
+        const camera = new THREE.PerspectiveCamera(
+            75,
+            window.innerWidth / window.innerHeight,
+            0.1,
+            1000
+        );
+        camera.position.set(0, 80, 100);
+        camera.lookAt(0, 0, 0);
+
+        const renderer = new THREE.WebGLRenderer({
+            antialias: true,
+            alpha: true
+        });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+        // Lighting
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(ambientLight);
+
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        directionalLight.position.set(50, 100, 50);
+        directionalLight.castShadow = true;
+        directionalLight.shadow.mapSize.width = 2048;
+        directionalLight.shadow.mapSize.height = 2048;
+        directionalLight.shadow.camera.left = -200;
+        directionalLight.shadow.camera.right = 200;
+        directionalLight.shadow.camera.top = 200;
+        directionalLight.shadow.camera.bottom = -200;
+        scene.add(directionalLight);
+
+        // Point light to follow sphere
+        const sphereLight = new THREE.PointLight(0x4CAF50, 1, 100);
+        scene.add(sphereLight);
+
+        // Maze definition (1 = wall, 0 = path)
+        const maze = [
+            [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+            [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1],
+            [1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1],
+            [1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1],
+            [1, 0, 1, 1, 1, 1, 1, 0, 1, 0, 1],
+            [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1],
+            [1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1],
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            [1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1],
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+        ];
+
+        // Store wall positions for collision detection
+        const walls = [];
+
+        // Create maze walls
+        const wallMaterial = new THREE.MeshStandardMaterial({
+            color: 0x2196F3,
+            roughness: 0.7,
+            metalness: 0.3
+        });
+
+        const mazeWidth = maze[0].length;
+        const mazeDepth = maze.length;
+        const offsetX = (mazeWidth * CONFIG.CELL_SIZE) / 2;
+        const offsetZ = (mazeDepth * CONFIG.CELL_SIZE) / 2;
+
+        for (let z = 0; z < mazeDepth; z++) {
+            for (let x = 0; x < mazeWidth; x++) {
+                if (maze[z][x] === 1) {
+                    const geometry = new THREE.BoxGeometry(
+                        CONFIG.CELL_SIZE,
+                        CONFIG.WALL_HEIGHT,
+                        CONFIG.CELL_SIZE
+                    );
+                    const wall = new THREE.Mesh(geometry, wallMaterial);
+
+                    const posX = x * CONFIG.CELL_SIZE - offsetX + CONFIG.CELL_SIZE / 2;
+                    const posZ = z * CONFIG.CELL_SIZE - offsetZ + CONFIG.CELL_SIZE / 2;
+
+                    wall.position.set(posX, CONFIG.WALL_HEIGHT / 2, posZ);
+                    wall.castShadow = true;
+                    wall.receiveShadow = true;
+
+                    scene.add(wall);
+
+                    // Store wall bounds for collision detection
+                    walls.push({
+                        minX: posX - CONFIG.CELL_SIZE / 2,
+                        maxX: posX + CONFIG.CELL_SIZE / 2,
+                        minZ: posZ - CONFIG.CELL_SIZE / 2,
+                        maxZ: posZ + CONFIG.CELL_SIZE / 2
+                    });
+                }
+            }
+        }
+
+        // Create floor
+        const floorGeometry = new THREE.PlaneGeometry(
+            mazeWidth * CONFIG.CELL_SIZE,
+            mazeDepth * CONFIG.CELL_SIZE
+        );
+        const floorMaterial = new THREE.MeshStandardMaterial({
+            color: 0x0f3460,
+            roughness: 0.8,
+            metalness: 0.2
+        });
+        const floor = new THREE.Mesh(floorGeometry, floorMaterial);
+        floor.rotation.x = -Math.PI / 2;
+        floor.receiveShadow = true;
+        scene.add(floor);
+
+        // Create sphere
+        const sphereGeometry = new THREE.SphereGeometry(CONFIG.SPHERE_RADIUS, 32, 32);
+        const sphereMaterial = new THREE.MeshStandardMaterial({
+            color: 0x4CAF50,
+            roughness: 0.3,
+            metalness: 0.7,
+            emissive: 0x2d7a3e,
+            emissiveIntensity: 0.3
+        });
+        const sphere = new THREE.Mesh(sphereGeometry, sphereMaterial);
+        sphere.position.set(
+            -offsetX + CONFIG.CELL_SIZE * 1.5,
+            CONFIG.SPHERE_RADIUS,
+            -offsetZ + CONFIG.CELL_SIZE * 1.5
+        );
+        sphere.castShadow = true;
+        sphere.receiveShadow = true;
+        scene.add(sphere);
+
+        // Sphere velocity
+        const velocity = new THREE.Vector3();
+
+        // Keyboard input state
+        const keys = {
+            w: false,
+            a: false,
+            s: false,
+            d: false,
+            ArrowUp: false,
+            ArrowLeft: false,
+            ArrowDown: false,
+            ArrowRight: false
+        };
+
+        // Keyboard event listeners
+        window.addEventListener('keydown', (e) => {
+            const key = e.key.toLowerCase();
+            if (key in keys || e.key in keys) {
+                keys[key in keys ? key : e.key] = true;
+                e.preventDefault();
+            }
+        });
+
+        window.addEventListener('keyup', (e) => {
+            const key = e.key.toLowerCase();
+            if (key in keys || e.key in keys) {
+                keys[key in keys ? key : e.key] = false;
+                e.preventDefault();
+            }
+        });
+
+        // Collision detection function
+        function checkCollision(newX, newZ) {
+            const sphereX = newX;
+            const sphereZ = newZ;
+            const radius = CONFIG.SPHERE_RADIUS + CONFIG.COLLISION_BUFFER;
+
+            for (const wall of walls) {
+                // Find closest point on the wall to the sphere center
+                const closestX = Math.max(wall.minX, Math.min(sphereX, wall.maxX));
+                const closestZ = Math.max(wall.minZ, Math.min(sphereZ, wall.maxZ));
+
+                // Calculate distance from sphere center to closest point
+                const distanceX = sphereX - closestX;
+                const distanceZ = sphereZ - closestZ;
+                const distanceSquared = distanceX * distanceX + distanceZ * distanceZ;
+
+                // Check if collision occurs
+                if (distanceSquared < radius * radius) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Update sphere movement
+        function updateMovement() {
+            // Calculate movement direction based on camera
+            const forward = new THREE.Vector3();
+            const right = new THREE.Vector3();
+
+            camera.getWorldDirection(forward);
+            forward.y = 0;
+            forward.normalize();
+
+            right.crossVectors(forward, new THREE.Vector3(0, 1, 0));
+            right.normalize();
+
+            // Reset velocity
+            velocity.set(0, 0, 0);
+
+            // Apply input
+            if (keys.w || keys.ArrowUp) {
+                velocity.add(forward.multiplyScalar(CONFIG.MOVE_SPEED));
+            }
+            if (keys.s || keys.ArrowDown) {
+                velocity.add(forward.multiplyScalar(-CONFIG.MOVE_SPEED));
+            }
+            if (keys.a || keys.ArrowLeft) {
+                velocity.add(right.multiplyScalar(-CONFIG.MOVE_SPEED));
+            }
+            if (keys.d || keys.ArrowRight) {
+                velocity.add(right.multiplyScalar(CONFIG.MOVE_SPEED));
+            }
+
+            // Calculate new position
+            const newX = sphere.position.x + velocity.x;
+            const newZ = sphere.position.z + velocity.z;
+
+            // Check X-axis collision
+            if (!checkCollision(newX, sphere.position.z)) {
+                sphere.position.x = newX;
+            }
+
+            // Check Z-axis collision
+            if (!checkCollision(sphere.position.x, newZ)) {
+                sphere.position.z = newZ;
+            }
+
+            // Rotate sphere based on movement
+            if (velocity.length() > 0) {
+                const axis = new THREE.Vector3(-velocity.z, 0, velocity.x).normalize();
+                const angle = velocity.length() * 0.1;
+                sphere.rotateOnWorldAxis(axis, angle);
+            }
+
+            // Update light position
+            sphereLight.position.copy(sphere.position);
+            sphereLight.position.y += 20;
+        }
+
+        // Orbit controls for camera
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+        controls.minDistance = 30;
+        controls.maxDistance = 300;
+        controls.maxPolarAngle = Math.PI / 2.2;
+
+        // Window resize handler
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Animation loop
+        function animate() {
+            requestAnimationFrame(animate);
+
+            updateMovement();
+            controls.update();
+
+            // Camera follows sphere with smooth interpolation
+            const targetCameraPosition = new THREE.Vector3(
+                sphere.position.x,
+                sphere.position.y + 80,
+                sphere.position.z + 100
+            );
+            camera.position.lerp(targetCameraPosition, 0.05);
+            camera.lookAt(sphere.position);
+
+            renderer.render(scene, camera);
+        }
+
+        animate();
+    </script>
+</body>
+</html>
