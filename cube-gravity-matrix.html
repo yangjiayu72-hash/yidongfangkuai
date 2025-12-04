@@ -24,7 +24,7 @@
         }
 
         #canvas-container.final-state {
-            background: linear-gradient(to bottom, #1a1a2e 0%, #0f3460 100%);
+            background: linear-gradient(to bottom, #0a0a1a 0%, #1a2a4a 50%, #2a4a7a 100%);
         }
 
         #info {
@@ -101,28 +101,51 @@
 
         const renderer = new THREE.WebGLRenderer({
             antialias: true,
-            alpha: true
+            alpha: true,
+            powerPreference: 'high-performance'
         });
         renderer.setSize(window.innerWidth, window.innerHeight);
-        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         renderer.shadowMap.enabled = true;
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.0;
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
         document.getElementById('canvas-container').appendChild(renderer.domElement);
 
-        // Lighting
-        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        // Enhanced lighting for soft global illumination
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
         scene.add(ambientLight);
 
-        const directionalLight1 = new THREE.DirectionalLight(0xffffff, 0.8);
-        directionalLight1.position.set(100, 200, 100);
+        // Main directional light with soft shadows
+        const directionalLight1 = new THREE.DirectionalLight(0xffffff, 0.7);
+        directionalLight1.position.set(150, 250, 150);
         directionalLight1.castShadow = true;
-        directionalLight1.shadow.mapSize.width = 2048;
-        directionalLight1.shadow.mapSize.height = 2048;
+        directionalLight1.shadow.mapSize.width = 4096;
+        directionalLight1.shadow.mapSize.height = 4096;
+        directionalLight1.shadow.camera.near = 0.5;
+        directionalLight1.shadow.camera.far = 1000;
+        directionalLight1.shadow.camera.left = -300;
+        directionalLight1.shadow.camera.right = 300;
+        directionalLight1.shadow.camera.top = 300;
+        directionalLight1.shadow.camera.bottom = -300;
+        directionalLight1.shadow.bias = -0.0001;
+        directionalLight1.shadow.radius = 4; // Soft shadow radius
         scene.add(directionalLight1);
 
-        const directionalLight2 = new THREE.DirectionalLight(0xffffff, 0.4);
+        // Fill light for ambient occlusion simulation
+        const directionalLight2 = new THREE.DirectionalLight(0xffffff, 0.3);
         directionalLight2.position.set(-100, 100, -100);
         scene.add(directionalLight2);
+
+        // Bottom fill light for subtle ambient occlusion on lower faces
+        const bottomLight = new THREE.DirectionalLight(0x8899ff, 0.2);
+        bottomLight.position.set(0, -100, 0);
+        scene.add(bottomLight);
+
+        // Hemisphere light for better ambient feel
+        const hemisphereLight = new THREE.HemisphereLight(0xffffff, 0x444444, 0.4);
+        scene.add(hemisphereLight);
 
         // Cube data structure
         class CubeData {
@@ -149,8 +172,9 @@
 
                 const material = new THREE.MeshStandardMaterial({
                     color: 0xffffff,
-                    roughness: 0.3,
-                    metalness: 0.1
+                    roughness: 0.25,
+                    metalness: 0.05,
+                    envMapIntensity: 1.0
                 });
 
                 const cube = new THREE.Mesh(geometry, material);
@@ -251,7 +275,16 @@
             resetToGrid();
         }
 
-        // Physics simulation
+        // Easing function for smooth velocity transitions
+        function easeOutCubic(t) {
+            return 1 - Math.pow(1 - t, 3);
+        }
+
+        function easeInOutCubic(t) {
+            return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        }
+
+        // Physics simulation with smooth easing
         function applyGravity() {
             if (!gravityCore || isResetting || isFlipping) return;
 
@@ -266,40 +299,58 @@
                 if (distance > CONFIG.MIN_DISTANCE) {
                     direction.normalize();
 
-                    // Apply gravity force
-                    const force = direction.multiplyScalar(CONFIG.GRAVITY_STRENGTH);
+                    // Apply gravity force with distance-based falloff
+                    const distanceFactor = Math.min(distance / 100, 1);
+                    const easedFactor = easeOutCubic(distanceFactor);
+                    const force = direction.multiplyScalar(CONFIG.GRAVITY_STRENGTH * easedFactor);
                     cubeData.velocity.add(force);
                 }
 
-                // Apply damping
-                cubeData.velocity.multiplyScalar(CONFIG.DAMPING);
+                // Apply smooth damping with easing
+                const velocityMagnitude = cubeData.velocity.length();
+                if (velocityMagnitude > 0.001) {
+                    cubeData.velocity.multiplyScalar(CONFIG.DAMPING);
+                } else {
+                    // Smooth stop for very small velocities
+                    cubeData.velocity.set(0, 0, 0);
+                }
 
-                // Check collisions with other cubes
+                // Check collisions with other cubes (more accurate)
                 const proposedPosition = cubeData.mesh.position.clone().add(cubeData.velocity);
 
-                let hasCollision = false;
                 cubes.forEach(otherCube => {
                     if (otherCube === cubeData) return;
 
                     const dist = proposedPosition.distanceTo(otherCube.mesh.position);
-                    if (dist < CONFIG.MIN_DISTANCE) {
-                        hasCollision = true;
+                    const minDist = CONFIG.MIN_DISTANCE;
 
-                        // Bounce back
-                        const pushBack = new THREE.Vector3()
+                    if (dist < minDist) {
+                        // Calculate repulsion force to maintain spacing
+                        const overlap = minDist - dist;
+                        const repulsionDir = new THREE.Vector3()
                             .subVectors(cubeData.mesh.position, otherCube.mesh.position)
-                            .normalize()
-                            .multiplyScalar(0.5);
-                        cubeData.velocity.add(pushBack);
+                            .normalize();
+
+                        // Apply repulsion with smooth easing
+                        const repulsionStrength = overlap * 0.3;
+                        const repulsionForce = repulsionDir.multiplyScalar(repulsionStrength);
+                        cubeData.velocity.add(repulsionForce);
+
+                        // Dampen velocity in collision direction
+                        const velocityAlongCollision = cubeData.velocity.dot(repulsionDir.normalize());
+                        if (velocityAlongCollision < 0) {
+                            const dampening = repulsionDir.multiplyScalar(velocityAlongCollision * 0.5);
+                            cubeData.velocity.sub(dampening);
+                        }
                     }
                 });
 
-                // Update position
+                // Update position with eased velocity
                 cubeData.mesh.position.add(cubeData.velocity);
             });
         }
 
-        // Reset to grid animation
+        // Reset to grid animation (0.6 seconds with uniform keyframes)
         function resetToGrid() {
             isResetting = true;
             const startTime = Date.now();
@@ -309,28 +360,33 @@
                 const elapsed = Date.now() - startTime;
                 const progress = Math.min(elapsed / CONFIG.RESET_DURATION, 1);
 
-                // Eased progress (ease-in-out cubic)
-                const eased = progress < 0.5
-                    ? 4 * progress * progress * progress
-                    : 1 - Math.pow(-2 * progress + 2, 3) / 2;
+                // Uniform eased progress using easeInOutCubic for smooth transitions
+                const eased = easeInOutCubic(progress);
 
+                // Update all cubes uniformly with no collision
                 cubes.forEach((cubeData, index) => {
                     cubeData.mesh.position.lerpVectors(
                         startPositions[index],
                         cubeData.originalPosition,
                         eased
                     );
+                    // Clear all velocities during reset
                     cubeData.velocity.set(0, 0, 0);
                 });
 
                 if (progress < 1) {
                     requestAnimationFrame(animate);
                 } else {
+                    // Ensure exact final positions
+                    cubes.forEach((cubeData) => {
+                        cubeData.mesh.position.copy(cubeData.originalPosition);
+                    });
+
                     isResetting = false;
                     gravityCore = null;
 
-                    // Start flip sequence
-                    setTimeout(() => flipMatrix(), 100);
+                    // Start flip sequence after grid is fully restored
+                    setTimeout(() => flipMatrix(), 50);
                 }
             }
 
@@ -388,41 +444,64 @@
             animate();
         }
 
-        // Apply final visual state
+        // Apply final visual state with enhanced colors and glow
         function applyFinalState() {
             isFinalState = true;
 
-            // Change background
+            // Smoothly transition background to gradient
             document.getElementById('canvas-container').classList.add('final-state');
 
-            // Generate 25 distinct colors
+            // Generate 25 distinct vibrant colors with better hue distribution
             const colors = [];
             for (let i = 0; i < 25; i++) {
-                const hue = (i * 360 / 25) % 360;
-                colors.push(new THREE.Color().setHSL(hue / 360, 0.8, 0.6));
+                // Use golden ratio for better color distribution
+                const hue = (i * 137.5) % 360; // Golden angle for optimal spacing
+                const saturation = 0.75 + (Math.sin(i * 0.5) * 0.15); // Vary saturation
+                const lightness = 0.55 + (Math.cos(i * 0.3) * 0.1); // Vary lightness
+                colors.push(new THREE.Color().setHSL(hue / 360, saturation, lightness));
             }
 
-            // Shuffle colors for variety
+            // Shuffle colors for visual variety
             for (let i = colors.length - 1; i > 0; i--) {
                 const j = Math.floor(Math.random() * (i + 1));
                 [colors[i], colors[j]] = [colors[j], colors[i]];
             }
 
-            // Apply colors and glow
+            // Apply colors with soft self-illumination glow
             cubes.forEach((cubeData, index) => {
-                cubeData.mesh.material.color = colors[index];
-                cubeData.mesh.material.emissive = colors[index];
-                cubeData.mesh.material.emissiveIntensity = 0.4;
-                cubeData.mesh.material.needsUpdate = true;
+                const color = colors[index];
+
+                // Animate color transition
+                const startColor = cubeData.mesh.material.color.clone();
+                const startTime = Date.now();
+                const duration = 800;
+
+                function animateColor() {
+                    const elapsed = Date.now() - startTime;
+                    const progress = Math.min(elapsed / duration, 1);
+                    const eased = easeInOutCubic(progress);
+
+                    cubeData.mesh.material.color.lerpColors(startColor, color, eased);
+                    cubeData.mesh.material.emissive.copy(color);
+                    cubeData.mesh.material.emissiveIntensity = 0.35 * eased;
+                    cubeData.mesh.material.needsUpdate = true;
+
+                    if (progress < 1) {
+                        requestAnimationFrame(animateColor);
+                    }
+                }
+
+                animateColor();
             });
 
             // Update info panel
             const info = document.getElementById('info');
             info.innerHTML = `
                 <h3>3D Cube Gravity Matrix</h3>
-                <p style="color: #4CAF50;"><strong>Sequence Complete!</strong></p>
-                <p>Matrix has been flipped 180°</p>
-                <p>All 25 cubes now display unique colors with soft glow</p>
+                <p style="color: #4CAF50;"><strong>✓ Sequence Complete!</strong></p>
+                <p>Matrix flipped 180° around Y-axis</p>
+                <p>25 unique colors with soft self-illumination</p>
+                <p style="margin-top: 10px; color: #888; font-size: 12px;">Cube size: 28mm | Spacing: 42mm</p>
             `;
         }
 
