@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Cube Gravity Matrix</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            overflow: hidden;
+            font-family: Arial, sans-serif;
+        }
+
+        #canvas-container {
+            width: 100vw;
+            height: 100vh;
+            background: #404040;
+            transition: background 0.8s ease;
+        }
+
+        #canvas-container.final-state {
+            background: linear-gradient(to bottom, #1a1a2e 0%, #0f3460 100%);
+        }
+
+        #info {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: white;
+            background: rgba(0, 0, 0, 0.5);
+            padding: 15px;
+            border-radius: 8px;
+            font-size: 14px;
+            max-width: 300px;
+            z-index: 10;
+        }
+
+        #info h3 {
+            margin-bottom: 10px;
+            color: #4CAF50;
+        }
+
+        #info p {
+            margin: 5px 0;
+            line-height: 1.5;
+        }
+    </style>
+</head>
+<body>
+    <div id="canvas-container"></div>
+    <div id="info">
+        <h3>3D Cube Gravity Matrix</h3>
+        <p><strong>Click</strong> any cube to set it as gravity core</p>
+        <p><strong>Drag</strong> to rotate space and apply gravity</p>
+        <p><strong>Release</strong> to reset and see the matrix flip</p>
+    </div>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // Configuration
+        const CONFIG = {
+            CUBE_SIZE: 28,
+            GRID_SIZE: 5,
+            SPACING: 42,
+            GRAVITY_STRENGTH: 0.08,
+            DAMPING: 0.92,
+            MIN_DISTANCE: 30,
+            RESET_DURATION: 600, // ms
+            FLIP_DURATION: 1000, // ms
+            HAPTIC_DURATION: 150 // ms
+        };
+
+        // Scene setup
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x404040);
+
+        const camera = new THREE.PerspectiveCamera(
+            60,
+            window.innerWidth / window.innerHeight,
+            0.1,
+            2000
+        );
+        camera.position.set(300, 250, 300);
+        camera.lookAt(0, 0, 0);
+
+        const renderer = new THREE.WebGLRenderer({
+            antialias: true,
+            alpha: true
+        });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+        // Lighting
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+
+        const directionalLight1 = new THREE.DirectionalLight(0xffffff, 0.8);
+        directionalLight1.position.set(100, 200, 100);
+        directionalLight1.castShadow = true;
+        directionalLight1.shadow.mapSize.width = 2048;
+        directionalLight1.shadow.mapSize.height = 2048;
+        scene.add(directionalLight1);
+
+        const directionalLight2 = new THREE.DirectionalLight(0xffffff, 0.4);
+        directionalLight2.position.set(-100, 100, -100);
+        scene.add(directionalLight2);
+
+        // Cube data structure
+        class CubeData {
+            constructor(mesh, gridPosition) {
+                this.mesh = mesh;
+                this.gridPosition = gridPosition.clone();
+                this.originalPosition = mesh.position.clone();
+                this.velocity = new THREE.Vector3();
+                this.isCore = false;
+            }
+        }
+
+        // Generate 5x5 cube grid
+        const cubes = [];
+        const gridOffset = (CONFIG.GRID_SIZE - 1) * (CONFIG.CUBE_SIZE + CONFIG.SPACING) / 2;
+
+        for (let x = 0; x < CONFIG.GRID_SIZE; x++) {
+            for (let z = 0; z < CONFIG.GRID_SIZE; z++) {
+                const geometry = new THREE.BoxGeometry(
+                    CONFIG.CUBE_SIZE,
+                    CONFIG.CUBE_SIZE,
+                    CONFIG.CUBE_SIZE
+                );
+
+                const material = new THREE.MeshStandardMaterial({
+                    color: 0xffffff,
+                    roughness: 0.3,
+                    metalness: 0.1
+                });
+
+                const cube = new THREE.Mesh(geometry, material);
+
+                const posX = x * (CONFIG.CUBE_SIZE + CONFIG.SPACING) - gridOffset;
+                const posZ = z * (CONFIG.CUBE_SIZE + CONFIG.SPACING) - gridOffset;
+
+                cube.position.set(posX, 0, posZ);
+                cube.castShadow = true;
+                cube.receiveShadow = true;
+
+                scene.add(cube);
+
+                const cubeData = new CubeData(
+                    cube,
+                    new THREE.Vector3(x, 0, z)
+                );
+                cubes.push(cubeData);
+            }
+        }
+
+        // Interaction state
+        let gravityCore = null;
+        let isDragging = false;
+        let isResetting = false;
+        let isFlipping = false;
+        let isFinalState = false;
+        let previousMousePosition = { x: 0, y: 0 };
+        let rotationVelocity = new THREE.Vector2();
+
+        // Raycaster for cube selection
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+
+        // Haptic feedback
+        function triggerHaptic() {
+            if (navigator.vibrate) {
+                navigator.vibrate(CONFIG.HAPTIC_DURATION);
+            }
+        }
+
+        // Mouse/touch event handlers
+        function onPointerDown(event) {
+            if (isResetting || isFlipping || isFinalState) return;
+
+            const rect = renderer.domElement.getBoundingClientRect();
+            mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+            mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(cubes.map(c => c.mesh));
+
+            if (intersects.length > 0) {
+                const selectedCube = cubes.find(c => c.mesh === intersects[0].object);
+                if (selectedCube) {
+                    // Set gravity core
+                    cubes.forEach(c => c.isCore = false);
+                    selectedCube.isCore = true;
+                    gravityCore = selectedCube;
+
+                    // Trigger haptic feedback
+                    triggerHaptic();
+
+                    // Visual feedback
+                    selectedCube.mesh.material.emissive = new THREE.Color(0x444444);
+                    selectedCube.mesh.material.emissiveIntensity = 0.3;
+
+                    isDragging = true;
+                    previousMousePosition = { x: event.clientX, y: event.clientY };
+                }
+            }
+        }
+
+        function onPointerMove(event) {
+            if (!isDragging || !gravityCore) return;
+
+            const deltaX = event.clientX - previousMousePosition.x;
+            const deltaY = event.clientY - previousMousePosition.y;
+
+            rotationVelocity.x = deltaY * 0.005;
+            rotationVelocity.y = deltaX * 0.005;
+
+            previousMousePosition = { x: event.clientX, y: event.clientY };
+        }
+
+        function onPointerUp(event) {
+            if (!isDragging || !gravityCore) return;
+
+            isDragging = false;
+
+            // Reset core visual
+            if (gravityCore) {
+                gravityCore.mesh.material.emissive = new THREE.Color(0x000000);
+                gravityCore.mesh.material.emissiveIntensity = 0;
+            }
+
+            // Start reset animation
+            resetToGrid();
+        }
+
+        // Physics simulation
+        function applyGravity() {
+            if (!gravityCore || isResetting || isFlipping) return;
+
+            cubes.forEach(cubeData => {
+                if (cubeData.isCore) return;
+
+                // Calculate direction to core
+                const direction = new THREE.Vector3()
+                    .subVectors(gravityCore.mesh.position, cubeData.mesh.position);
+                const distance = direction.length();
+
+                if (distance > CONFIG.MIN_DISTANCE) {
+                    direction.normalize();
+
+                    // Apply gravity force
+                    const force = direction.multiplyScalar(CONFIG.GRAVITY_STRENGTH);
+                    cubeData.velocity.add(force);
+                }
+
+                // Apply damping
+                cubeData.velocity.multiplyScalar(CONFIG.DAMPING);
+
+                // Check collisions with other cubes
+                const proposedPosition = cubeData.mesh.position.clone().add(cubeData.velocity);
+
+                let hasCollision = false;
+                cubes.forEach(otherCube => {
+                    if (otherCube === cubeData) return;
+
+                    const dist = proposedPosition.distanceTo(otherCube.mesh.position);
+                    if (dist < CONFIG.MIN_DISTANCE) {
+                        hasCollision = true;
+
+                        // Bounce back
+                        const pushBack = new THREE.Vector3()
+                            .subVectors(cubeData.mesh.position, otherCube.mesh.position)
+                            .normalize()
+                            .multiplyScalar(0.5);
+                        cubeData.velocity.add(pushBack);
+                    }
+                });
+
+                // Update position
+                cubeData.mesh.position.add(cubeData.velocity);
+            });
+        }
+
+        // Reset to grid animation
+        function resetToGrid() {
+            isResetting = true;
+            const startTime = Date.now();
+            const startPositions = cubes.map(c => c.mesh.position.clone());
+
+            function animate() {
+                const elapsed = Date.now() - startTime;
+                const progress = Math.min(elapsed / CONFIG.RESET_DURATION, 1);
+
+                // Eased progress (ease-in-out cubic)
+                const eased = progress < 0.5
+                    ? 4 * progress * progress * progress
+                    : 1 - Math.pow(-2 * progress + 2, 3) / 2;
+
+                cubes.forEach((cubeData, index) => {
+                    cubeData.mesh.position.lerpVectors(
+                        startPositions[index],
+                        cubeData.originalPosition,
+                        eased
+                    );
+                    cubeData.velocity.set(0, 0, 0);
+                });
+
+                if (progress < 1) {
+                    requestAnimationFrame(animate);
+                } else {
+                    isResetting = false;
+                    gravityCore = null;
+
+                    // Start flip sequence
+                    setTimeout(() => flipMatrix(), 100);
+                }
+            }
+
+            animate();
+        }
+
+        // Flip matrix 180 degrees around Y-axis
+        function flipMatrix() {
+            isFlipping = true;
+            const startTime = Date.now();
+
+            // Calculate center of grid
+            const center = new THREE.Vector3();
+            cubes.forEach(c => center.add(c.mesh.position));
+            center.divideScalar(cubes.length);
+
+            function animate() {
+                const elapsed = Date.now() - startTime;
+                const progress = Math.min(elapsed / CONFIG.FLIP_DURATION, 1);
+
+                // Eased progress
+                const eased = progress < 0.5
+                    ? 4 * progress * progress * progress
+                    : 1 - Math.pow(-2 * progress + 2, 3) / 2;
+
+                const angle = eased * Math.PI; // 180 degrees
+
+                cubes.forEach(cubeData => {
+                    // Get position relative to center
+                    const relativePos = new THREE.Vector3()
+                        .subVectors(cubeData.originalPosition, center);
+
+                    // Rotate around Y-axis
+                    const rotatedX = relativePos.x * Math.cos(angle) - relativePos.z * Math.sin(angle);
+                    const rotatedZ = relativePos.x * Math.sin(angle) + relativePos.z * Math.cos(angle);
+
+                    cubeData.mesh.position.set(
+                        center.x + rotatedX,
+                        cubeData.originalPosition.y,
+                        center.z + rotatedZ
+                    );
+
+                    // Rotate cube itself
+                    cubeData.mesh.rotation.y = angle;
+                });
+
+                if (progress < 1) {
+                    requestAnimationFrame(animate);
+                } else {
+                    isFlipping = false;
+                    applyFinalState();
+                }
+            }
+
+            animate();
+        }
+
+        // Apply final visual state
+        function applyFinalState() {
+            isFinalState = true;
+
+            // Change background
+            document.getElementById('canvas-container').classList.add('final-state');
+
+            // Generate 25 distinct colors
+            const colors = [];
+            for (let i = 0; i < 25; i++) {
+                const hue = (i * 360 / 25) % 360;
+                colors.push(new THREE.Color().setHSL(hue / 360, 0.8, 0.6));
+            }
+
+            // Shuffle colors for variety
+            for (let i = colors.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [colors[i], colors[j]] = [colors[j], colors[i]];
+            }
+
+            // Apply colors and glow
+            cubes.forEach((cubeData, index) => {
+                cubeData.mesh.material.color = colors[index];
+                cubeData.mesh.material.emissive = colors[index];
+                cubeData.mesh.material.emissiveIntensity = 0.4;
+                cubeData.mesh.material.needsUpdate = true;
+            });
+
+            // Update info panel
+            const info = document.getElementById('info');
+            info.innerHTML = `
+                <h3>3D Cube Gravity Matrix</h3>
+                <p style="color: #4CAF50;"><strong>Sequence Complete!</strong></p>
+                <p>Matrix has been flipped 180°</p>
+                <p>All 25 cubes now display unique colors with soft glow</p>
+            `;
+        }
+
+        // Apply rotation from dragging
+        function updateRotation() {
+            if (isDragging && rotationVelocity.length() > 0) {
+                // Rotate all cubes around origin
+                cubes.forEach(cubeData => {
+                    const position = cubeData.mesh.position.clone();
+
+                    // Rotate around X axis
+                    const cosX = Math.cos(rotationVelocity.x);
+                    const sinX = Math.sin(rotationVelocity.x);
+                    const y1 = position.y * cosX - position.z * sinX;
+                    const z1 = position.y * sinX + position.z * cosX;
+
+                    // Rotate around Y axis
+                    const cosY = Math.cos(rotationVelocity.y);
+                    const sinY = Math.sin(rotationVelocity.y);
+                    const x2 = position.x * cosY + z1 * sinY;
+                    const z2 = -position.x * sinY + z1 * cosY;
+
+                    cubeData.mesh.position.set(x2, y1, z2);
+                });
+
+                // Decay rotation velocity
+                rotationVelocity.multiplyScalar(0.95);
+            }
+        }
+
+        // Event listeners
+        renderer.domElement.addEventListener('mousedown', onPointerDown);
+        renderer.domElement.addEventListener('mousemove', onPointerMove);
+        renderer.domElement.addEventListener('mouseup', onPointerUp);
+        renderer.domElement.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            const touch = e.touches[0];
+            onPointerDown({ clientX: touch.clientX, clientY: touch.clientY });
+        });
+        renderer.domElement.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            const touch = e.touches[0];
+            onPointerMove({ clientX: touch.clientX, clientY: touch.clientY });
+        });
+        renderer.domElement.addEventListener('touchend', (e) => {
+            e.preventDefault();
+            onPointerUp({});
+        });
+
+        // Window resize handler
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Animation loop
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (!isFinalState) {
+                updateRotation();
+                applyGravity();
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        animate();
+    </script>
+</body>
+</html>
